@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gk-deploy"
+version = "0.1.0"
+description = "Dual-Piper real-robot deployment clients for fine-tuned pi0.5 (OpenPI) and FastWAM."
+requires-python = ">=3.10"
+dependencies = [
+    "imageio>=2.33",
+    "imageio-ffmpeg",
+    "msgpack",
+    "numpy<2",
+    "opencv-python==4.11.0.86",
+    "pillow>=10",
+    "piper_sdk==0.6.2",
+    "pyrealsense2==2.59.1.11053; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "PyYAML",
+    "scipy",
+    "websockets>=14,<16",
+]
+
+[project.scripts]
+gk-pi05-client = "run_pi05_client:main"
+gk-fastwam-client = "run_fastwam_client:main"
+
+[tool.setuptools]
+py-modules = [
+    "run_pi05_client",
+    "run_fastwam_client",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["clients*", "hardware*", "rollout*"]

@@ -1,0 +1,13 @@
+  cd /home/lee/gk/deployment
+  .venv/bin/python run_pi05_client.py \
+    --host 127.0.0.1 --port 8001 \
+    --prompt "Pick up the pen, hand it over to the other arm and then place it in to the pen 
+  holder" \
+    --policy-config configs/policies/pi05_piper.yaml \
+    --control-mode joints \
+    --execution-mode streaming \
+    --fps 10 \
+    --chunk-size 20 \
+    --joint-speed-percent 20 \
+    --rollout-steps 0 \
+

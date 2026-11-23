@@ -1,0 +1,70 @@
+# Policy spec for the fine-tuned `pi05_piper` in BdttK/openpi
+# (server side: gk/openpi, config name `pi05_piper`).
+#
+# Run `python run_pi05_client.py --spec-only` to print how this file is
+# interpreted.
+#
+# Alignment with `src/openpi/training/config.py::pi05_piper` +
+# `src/openpi/policies/piper_policy.py`:
+#   - client sends the full 32D Piper state; the server's PiperInputs selects
+#     [0:6, 6, 16:22, 22] -> 14D joint+gripper and drops ee_pos/ee_rot.
+#   - images are sent channels-first (CHW), as LeRobot training data is.
+#     PiperInputs rearranges to HWC, then ResizeImages(224) runs server-side.
+#   - the model outputs 32D; PiperOutputs slices to 14D.
+#   - verified rollout settings: 10 Hz control, execute 8 actions per chunk.
+#
+# Dual-arm dimension reference:
+#   all + rot6d   -> 32 dims  (6+1+3+6 per arm)   <- state sent to server
+#   joint_gripper -> 14 dims  (6+1 per arm)       <- action returned
+
+name: pi05_piper
+# Model's action horizon (Pi0Config default for pi05).
+action_horizon: 50
+# Execute only the first N actions of each chunk before re-querying.
+default_chunk_size: 8
+model_action_dim: 32
+
+# Same default prompt as the training config.
+default_prompt: "Pick up the pen, hand it over to the other arm and then place it in to the pen holder"
+
+state_space:
+  ids: all
+  arms: dual
+  ee_rotation: rot6d
+  gripper:
+    type: raw
+    threshold: 0.01
+    full_width: 0.10
+
+action_space:
+  ids: joint_gripper
+  arms: dual
+  ee_rotation: rot6d
+  gripper:
+    type: raw
+    threshold: 0.01
+    full_width: 0.10
+
+image_space:
+  ids:
+    - cam_high
+    - cam_left_wrist
+    - cam_right_wrist
+
+# Observation keys sent to the server. Must match pi05_piper's RepackTransform.
+image_keys:
+  cam_high: observation.images.cam_high
+  cam_left_wrist: observation.images.cam_left_wrist
+  cam_right_wrist: observation.images.cam_right_wrist
+
+# `chw` for openpi LeRobot Aloha/Piper configs; use `hwc` for custom
+# SLAI configs whose input transform expects channels-last.
+image_layout: chw
+
+# `repacked` = {"state", "images", "prompt"}. This is what openpi's
+# serve_policy.py expects: create_trained_policy() does not apply the training
+# config's repack transform at serving time, so the client must send the
+# post-repack keys directly.
+# Use `dataset` only for servers that apply their own repack transform and
+# expect {"observation.state", "observation.images.*"}.
+payload_format: repacked

@@ -1,0 +1,13 @@
+# Robot-side deployment environment.
+# GPU server needs none of these; it runs openpi / FastWAM in its own env.
+imageio>=2.33
+imageio-ffmpeg
+msgpack
+numpy<2
+opencv-python==4.11.0.86
+pillow>=10
+piper_sdk==0.6.2
+pyrealsense2==2.59.1.11053; sys_platform == 'linux' and platform_machine == 'x86_64'
+PyYAML
+scipy
+websockets>=14,<16
