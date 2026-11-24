@@ -1,6 +1,13 @@
 # 上传说明
 
-本仓库是 `/home/lee/gk/deployment` 的源码快照（含 23 项离线测试）。
+本仓库是 `/home/lee/gk/deployment` 的源码快照（含 34 项离线测试）。
+
+包含三种真机推理入口：
+
+- `run_pi05_client.py`：OpenPI pi0/pi0.5（WebSocket + msgpack）
+- `run_fastwam_client.py`：比赛环境 FastWAM（HTTP `POST /infer`）
+- `run_fastwam_native_client.py`：`BdttK/FastWAM` 原生 `scripts/fastwam_serve.py`
+  （msgpack WebSocket、有状态逐帧 `select_action`、pip `msgpack-numpy` 线格式）
 
 未上传：
 

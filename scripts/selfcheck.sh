@@ -9,4 +9,5 @@ export PYTHONDONTWRITEBYTECODE=1
 python -m unittest discover -s tests -v
 python run_pi05_client.py --spec-only >/dev/null
 python run_fastwam_client.py --spec-only >/dev/null
+python run_fastwam_native_client.py --spec-only >/dev/null
 echo "selfcheck ok"

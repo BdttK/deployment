@@ -30,7 +30,7 @@ Authorization: Api-Key <api_key>
 
 | 键 | 类型 | 说明 |
 | --- | --- | --- |
-| `state` | `float64[state_dim]` | 默认 32D，见 §3 |
+| `state` | `float64[state_dim]` | 默认 32D，见 §4 |
 | `images` | `dict[str, np.ndarray]` | 三个相机，值见下 |
 | `images.cam_high` | `uint8[3,H,W]` | RGB，CHW（`image_layout: chw`） |
 | `images.cam_left_wrist` | `uint8[3,H,W]` | 同上 |
@@ -55,7 +55,7 @@ Authorization: Api-Key <api_key>
 {"actions": np.ndarray[float, (horizon, action_dim)]}
 ```
 
-也兼容 `{"action": ...}`。`action_dim` 默认 14（见 §4）；`horizon` 通常为 50。
+也兼容 `{"action": ...}`。`action_dim` 默认 14（见 §5）；`horizon` 通常为 50。
 客户端只取前 `action_space` 维度，剩余 padding 会被忽略。
 
 ### 1.4 可选：预测视频
@@ -110,11 +110,62 @@ Content-Type: application/json
 }
 ```
 
-`action` 也可以是 `actions` 键；每帧顺序见 §4。
+`action` 也可以是 `actions` 键；每帧顺序见 §5。
 
 ---
 
-## 3. State 向量布局（默认 `ids: all`, `ee_rotation: rot6d`）
+## 3. FastWAM 原生（msgpack WebSocket，`fastwam_serve.py`）
+
+与 `BdttK/FastWAM` 的 `scripts/fastwam_serve.py` 完全一致，默认端口 **8001**。
+这是**有状态**的逐帧协议，与 §2 的 HTTP `/infer` 互不兼容；客户端入口是
+`run_fastwam_native_client.py`（`clients/fastwam_native.py`）。
+
+### 3.1 连接与 reset
+
+```
+ws://<host>:<port>
+```
+
+服务端连接后**不主动发 metadata**。客户端先发一条 reset 作为握手，同时清空
+服务端残留的 chunk 队列（每轮 rollout 开始前、被打断后都要发）：
+
+| 方向 | 报文 |
+| --- | --- |
+| client → server | `{"type": "reset"}` |
+| server → client | `{"ok": true}` |
+
+若端口上其实是 openpi（§1）或 HTTP 服务（§2），客户端会在握手阶段直接报
+协议错误，不会把错误的报文发到硬件链路里。
+
+### 3.2 select_action（每个控制步一次）
+
+| 键 | 类型 | 说明 |
+| --- | --- | --- |
+| `type` | `str` | 固定 `"select_action"` |
+| `images` | `dict[str, uint8 HWC]` | 三路 **RGB** 原始帧，键名见 §6 |
+| `state` | `float32[32]` | 布局见 §4 |
+| `task` | `str` | 训练指令文本；服务端包成 `DEFAULT_PROMPT.format(task=...)` |
+
+服务端内部每 `--replan-steps` 次调用跑一次 chunk 推理（默认 8 步），其余调用
+直接返回队列里的下一个动作。所以客户端必须**串行、每控制步调用一次**（不能像
+§1 那样开异步推理线程并发请求，否则会打乱服务端队列）。chunk 长度
+（`num_frames-1`，默认 32）与 `--num-inference-steps` 都由服务端命令行决定，
+客户端不发送这两个参数。
+
+### 3.3 响应
+
+```python
+{"action": np.float32[32]}   # 一步；每臂 16 维，布局同 §4 的 state
+```
+
+客户端用 `[0:6, 6, 16:22, 22]` 从 32D 中抽出 14D 关节+夹爪（§5）后下发。
+服务端返回 `{"error": "..."}` 时客户端抛 `RuntimeError`。
+原生协议没有 HTTP 版的可选 `predicted_video_b64`；要看想象视频，用服务端
+`--visualize-future` 落盘。
+
+---
+
+## 4. State 向量布局（默认 `ids: all`, `ee_rotation: rot6d`）
 
 共 32 维，左右臂各 16 维：
 
@@ -137,7 +188,7 @@ Content-Type: application/json
 
 ---
 
-## 4. Action 向量布局（默认 `ids: joint_gripper`）
+## 5. Action 向量布局（默认 `ids: joint_gripper`）
 
 共 14 维，左右臂各 7 维：
 
@@ -165,9 +216,11 @@ Content-Type: application/json
 
 ---
 
-## 5. 图像与相机
+## 6. 图像与相机
 
 - RealSense 采集为 BGR（`rs.format.bgr8`）。
 - 发往 pi0.5 前转为 RGB；FastWAM 编码 PNG 时转回 BGR 再 `cv2.imencode`，保证服务端
   解码得到 RGB。
+- FastWAM 原生协议直接发 RGB HWC `uint8` 数组；服务端 `fastwam_serve.py` 自己拼成
+  `[384, 320]` 网格（cam_high 上、左右腕下），客户端不做缩放。
 - 默认 640×480@30fps；服务端若要求其他分辨率，在服务端预处理，客户端不做缩放。

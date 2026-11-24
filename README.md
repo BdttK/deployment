@@ -6,10 +6,13 @@
 | 模型 | 推理协议 | 客户端入口 | 典型服务端 |
 | --- | --- | --- | --- |
 | OpenPI **pi0 / pi0.5**（微调后） | WebSocket + msgpack | `run_pi05_client.py` | openpi `scripts/serve_policy.py` |
-| **FastWAM**（微调后） | HTTP JSON (`POST /infer`) | `run_fastwam_client.py` | FastWAM `scripts/server.py` |
+| **FastWAM**（微调后） | HTTP JSON (`POST /infer`) | `run_fastwam_client.py` | 比赛环境 FastWAM `scripts/server.py` |
+| **FastWAM 原生**（微调后） | WebSocket + msgpack，有状态逐帧 | `run_fastwam_native_client.py` | `BdttK/FastWAM` `scripts/fastwam_serve.py` |
 
 > `challenge_ws` 只作为只读参考，本目录中的任何代码、配置、产物都不会写回它。
 > 模型权重和推理服务运行在你自己的 GPU 服务器上；本目录只运行在机械臂控制端。
+> FastWAM 的两种协议**互不兼容**：HTTP `:8765/infer` 与原生 msgpack WebSocket
+> `:8001`，客户端会各自做协议预检，连错端口会直接报错。
 
 ---
 
@@ -23,6 +26,7 @@
 │                    │            │ RobotSnapshot                    │
 │                    │            v                                  │
 │                    │      clients/openpi.py  |  clients/fastwam.py │
+│                    │      clients/fastwam_native.py                 │
 │                    │            │ payload                          │
 │                    │            v                                  │
 │                    │      websocket / HTTP  ───────────────┐       │
@@ -38,15 +42,18 @@
                                                              │ 局域网
 ┌──────────────────────── GPU 服务器 ────────────────────────┼───────┐
 │  pi0.5: openpi serve_policy.py  ws://0.0.0.0:<port>  <──────┘       │
-│  FastWAM: scripts/server.py     http://0.0.0.0:8765/infer           │
+│  FastWAM 原生: fastwam_serve.py  ws://0.0.0.0:8001                  │
+│  FastWAM 比赛 HTTP: scripts/server.py  http://0.0.0.0:8765/infer    │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-两种执行模式：
+三种执行方式：
 
 - `chunk_sync`：同步推理，拿到一个 chunk 后逐帧执行，再请求下一个。实现简单、行为确定。
 - `streaming`：后台线程按 `--inference-rate` 持续推理，动作缓冲做时间维平滑
   （`latency_k` / `min_smooth_steps` / `buffer_max_chunks`）。延迟更低、动作更连续，推荐实机使用。
+- FastWAM 原生协议只有 `chunk_sync`：服务端自己维护 chunk 队列，客户端必须逐帧串行
+  调用 `select_action`，不能并发推理。
 
 ---
 
@@ -57,6 +64,7 @@
 ├── deployment/                 # 本目录：机器人控制端
 │   ├── run_pi05_client.py          # pi0 / pi0.5 真机入口
 │   ├── run_fastwam_client.py       # FastWAM 真机入口（比赛 HTTP /infer 协议）
+│   ├── run_fastwam_native_client.py # FastWAM 真机入口（原生 msgpack WebSocket）
 │   ├── hardware/                   # Piper SDK + RealSense 封装（与 challenge_deploy 一致）
 │   │   ├── config.py               # YAML 配置加载
 │   │   ├── constants.py            # 相机/CAN 默认值、14D 初始位姿、夹爪量纲
@@ -68,7 +76,8 @@
 │   ├── clients/
 │   │   ├── base.py                 # 动作解码、夹爪编码、指令下发
 │   │   ├── openpi.py               # pi0/pi0.5 WebSocket 客户端（已去 openpi 依赖）
-│   │   ├── fastwam.py              # FastWAM HTTP 客户端
+│   │   ├── fastwam.py              # FastWAM HTTP 客户端（比赛 /infer）
+│   │   ├── fastwam_native.py       # FastWAM 原生 msgpack WebSocket 客户端
 │   │   ├── slai_piper_policy.py    # state/action/image space 定义（与训练端对齐）
 │   │   ├── specs.py                # spec 摘要
 │   │   ├── websocket_client_policy.py
@@ -88,15 +97,15 @@
 │   │   ├── probe_policy_server.py  # 不动机器人，直接探测 GPU 服务端
 │   │   ├── mock_policy_server.py   # 本地 mock 服务端（协议自检）
 │   │   └── selfcheck.sh            # 一键离线自检
-│   ├── tests/                      # 23 项单元 + 协议端到端测试（无需真机/权重）
+│   ├── tests/                      # 33 项单元 + 协议端到端测试（无需真机/权重）
 │   ├── docs/
 │   │   ├── protocols.md            # 客户端-服务端精确报文格式
 │   │   └── deployment.md           # 两模型服务端 + 机器人端部署步骤
 │   ├── CLAUDE.md                   # 项目约定（challenge_ws 只读边界等）
 │   ├── requirements.txt
 │   └── pyproject.toml
-└── openpi/                     # BdttK/openpi：服务器侧推理仓库（pi05_piper）
-```
+├── openpi/                     # BdttK/openpi：服务器侧推理仓库（pi05_piper）
+├── FastWAM/                    # BdttK/FastWAM：原生推理/训练仓库（fastwam_serve.py）
 └── artifacts/                  # 录制产物（运行后生成）
 ```
 
@@ -165,14 +174,15 @@ cd /home/lee/gk/deployment
 PYTHONPATH=. python -m unittest discover -s tests -v
 ```
 
-应看到 `Ran 23 tests ... OK`。
+应看到 `Ran 33 tests ... OK`。
 
 ### 5.2 本地 mock 链路
 
-终端 A（模拟服务端）：
+终端 A（模拟服务端，三选一）：
 
 ```bash
-python scripts/mock_policy_server.py --kind both
+python scripts/mock_policy_server.py --kind both            # pi0.5 + FastWAM HTTP
+python scripts/mock_policy_server.py --kind fastwam-native  # FastWAM 原生 WebSocket :8001
 ```
 
 终端 B（模拟客户端探测，不会连接机械臂）：
@@ -180,9 +190,12 @@ python scripts/mock_policy_server.py --kind both
 ```bash
 python scripts/probe_policy_server.py --kind pi05   --infer --prompt "test"
 python scripts/probe_policy_server.py --kind fastwam --infer --prompt "test"
+python scripts/probe_policy_server.py --kind fastwam-native --infer --instruction "test"
 ```
 
-两条都返回 `infer_ok: true` 且 action shape 为 `[N, 14]`，说明报文、序列化、动作解码正常。
+pi0.5 / FastWAM HTTP 返回 `infer_ok: true` 且 action shape 为 `[N, 14]`；
+FastWAM 原生返回 `[1, 14]`（服务端每次只回一步 32D，客户端抽成 14D）。
+三条都通过说明报文、序列化、动作解码正常。
 
 ### 5.3 探测你的 GPU 服务器
 
@@ -200,12 +213,24 @@ python scripts/probe_policy_server.py --kind fastwam --host <server-ip> --port 8
 # FastWAM：真发一帧零观测
 python scripts/probe_policy_server.py --kind fastwam --host <server-ip> --port 8765 \
     --infer --prompt "grasp the towel to clean the plate"
+
+# FastWAM 原生（fastwam_serve.py）：reset 握手 + 真发一帧零观测，返回 [1, 14]
+python scripts/probe_policy_server.py --kind fastwam-native --host <server-ip> --port 8001 \
+    --infer --instruction "Pick up the pen, hand it over to the other arm and then place it in to the pen holder"
 ```
+
+> `fastwam-native` 的 `--instruction` 是训练指令文本（服务端包成
+> `DEFAULT_PROMPT.format(task=...)`）；服务端 Hydra 的 `--task cobotmagic` 是另一个
+> 参数，只影响配置，不在报文里。
 
 ### 5.4 本机已完成的验证（2026-11-23）
 
 - `deployment/.venv` 已按 `requirements.txt` 建好（Python 3.10）。
-- 23 项测试全部通过。
+- 23 项测试全部通过（2026-11-24 新增 FastWAM 原生客户端后为 33 项）。
+- 2026-11-24：新增原生 WebSocket 客户端 `run_fastwam_native_client.py` +
+  `clients/fastwam_native.py`，与 `scripts/mock_policy_server.py --kind fastwam-native`
+  完成 reset/select_action 端到端验证（含“连到 openpi 服务端时报协议错误”的用例）。
+  真机 dry-run 需等你那台 GPU 服务器启动 `fastwam_serve.py` 后再跑。
 - 使用本机 3 路 RealSense（`339222071893 / 419622072371 / 419522070862`）和
   can0/can1 **只读**状态，对本地 mock 服务分别跑了两个真实入口的 `--dry-run --record`：
   - `run_pi05_client.py`：拿到 32D 真实状态，送 CHW 三视角图，解码 14D 动作，
@@ -321,14 +346,17 @@ python run_pi05_client.py \
 
 ## 7. 部署 FastWAM
 
-> ⚠️ **协议版本提醒**：下面这一节对应的是比赛测评环境里的 FastWAM HTTP 服务
-> （`POST /infer`，返回 14D action）。如果你服务器上跑的是 `BdttK/FastWAM` 的
-> 原生 `scripts/fastwam_serve.py`（msgpack WebSocket :8001，32D action，
-> 有 reset/select_action 会话语义），则当前 `run_fastwam_client.py` **不适用**，
-> 需要一个原生 WebSocket 客户端。克隆 `BdttK/FastWAM` 后可按
-> `fastwam_serve.py` 的报文补齐。
+> ⚠️ **两个互不兼容的协议**：
+> - **比赛 HTTP 服务**（§7.1）：`POST /infer`，端口 8765，一次返回 14D action chunk。
+> - **原生 WebSocket 服务**（§7.2）：`BdttK/FastWAM` 的 `scripts/fastwam_serve.py`，
+>   msgpack、默认 8001、有 reset/select_action 会话语义，每次回一步 32D action。
+>
+> 客户端入口分别是 `run_fastwam_client.py` 和 `run_fastwam_native_client.py`；
+> 连错服务端会在预检/握手阶段直接报协议错误，不会下发错误动作。
 
-### 7.1 GPU 服务器端
+### 7.1 比赛 HTTP 服务（`POST /infer`）
+
+#### 7.1.1 GPU 服务器端
 
 ```bash
 cd <fastwam_repo>
@@ -340,7 +368,7 @@ python scripts/server.py \
 客户端发送：三路当前帧 RGB（base64 PNG）、32D raw proprio、`instruction`、
 `action_horizon`，期望返回 14D（双臂 6 关节 + 1 夹爪）action chunk。
 
-### 7.2 机器人端
+#### 7.1.2 机器人端
 
 ```bash
 python run_fastwam_client.py \
@@ -356,11 +384,88 @@ python run_fastwam_client.py \
 - `--skip-server-preflight` 跳过空 payload 预检（服务端协议不匹配时不要加）。
 - FastWAM 服务端默认不返回预测视频；只有 `--save-video-pred` 启动时才可能在录制结束时拉取。
 
+### 7.2 原生 WebSocket 服务（`BdttK/FastWAM` `fastwam_serve.py`）
+
+参考副本在 `/home/lee/gk/FastWAM`；真机操作细节见其
+`docs/cobotmagic_fastwam_inference.md`。
+
+#### 7.2.1 GPU 服务器端
+
+一次性准备（权重、Wan 组件、ActionDiT backbone）见 FastWAM 仓库文档；之后：
+
+```bash
+cd /root/gk/FastWAM
+conda activate fastwam
+python scripts/fastwam_serve.py \
+    --ckpt checkpoints/fastwam_cobotmagic_20261120/model.pt \
+    --stats checkpoints/fastwam_cobotmagic_20261120/dataset_stats.json \
+    --task cobotmagic \
+    --device cuda:0 \
+    --host 0.0.0.0 --port 8001 \
+    --num-inference-steps 10 \
+    --replan-steps 8
+```
+
+- `--task cobotmagic` 是服务端 Hydra 配置名，不是指令文本；**不要**把它当成客户端的
+  `--instruction`。
+- chunk 长度、去噪步数、重规划间隔都在服务端命令行，客户端不发送。
+- 看到 `serving native FastWAM on 0.0.0.0:8001` 即就绪；端口要和 openpi 错开。
+
+#### 7.2.2 机器人端
+
+```bash
+# 1) 只看 spec，不连服务/硬件
+python run_fastwam_native_client.py --spec-only
+
+# 2) 只探服务端（reset 握手 + 一帧零观测），不动机器人
+python scripts/probe_policy_server.py --kind fastwam-native --host 127.0.0.1 --port 8001 \
+    --infer --instruction "<训练指令原文>"
+
+# 3) 连硬件但不下发动作
+python run_fastwam_native_client.py --host 127.0.0.1 --port 8001 \
+    --instruction "<训练指令原文>" --dry-run
+
+# 4) 正式运行（10 Hz，与数据集一致）
+python run_fastwam_native_client.py --host 127.0.0.1 --port 8001 \
+    --instruction "<训练指令原文>" \
+    --fps 10 --rollout-steps 600 --record
+```
+
+默认指令是 CobotMagic items-handover 的原文
+`Pick up the pen, hand it over to the other arm and then place it in to the pen holder`；
+训练用的是什么就必须发什么。`--dry-run` 会额外打印 14D 动作和当前关节，方便先核对
+“绝对 vs 增量”和 FK/rot6d 约定。
+
+> 带宽：原生协议每步发 3 路原始 640×480 RGB（约 2.7 MB），10 Hz 约 27 MB/s。
+> 直连局域网没问题；走 SSH 隧道/公网时先确认带宽，必要时在服务端侧降采样前
+> 通过客户端改相机分辨率（`configs/dual_piper.yaml`），不要两侧各缩一次。
+
+#### 7.2.3 和 HTTP 版的差异
+
+| 项 | 比赛 HTTP（§7.1） | 原生 WebSocket（§7.2） |
+| --- | --- | --- |
+| 端口/入口 | `:8765/infer`，`run_fastwam_client.py` | `:8001`，`run_fastwam_native_client.py` |
+| 预检 | POST 空对象，期望 400 含 `images` | `{"type":"reset"}`，期望 `{"ok":true}` |
+| 指令字段 | `instruction` | `task`（`--instruction`/`--prompt`） |
+| 响应 | `[horizon, 14]` chunk | 每步 `32D`，客户端抽 14D |
+| 执行模式 | `chunk_sync` / `streaming` | 只能 `chunk_sync`（服务端有状态，必须串行） |
+| 服务端旋钮 | 客户端可透传 `action_horizon` 等 | 全在服务端 CLI（`--replan-steps` 等） |
+| 预测视频 | 可选 `predicted_video_b64` | 无；服务端 `--visualize-future` 落盘 |
+
+### 7.3 原生服务端的节奏
+
+- 控制频率 10 Hz；服务端每 `--replan-steps` 次 `select_action` 跑一次 chunk 推理，
+  其余调用直接回队列。推理一次性 1–2 s 会落在 chunk 边界那一帧，属于正常抖动。
+- 若机器人等动作（chunk 太短/推理太慢），增大服务端 `--replan-steps` 或降低
+  `--num-inference-steps`；客户端 `--fps` 只决定下发节奏。
+- 被 Ctrl-C / 中断后，客户端会自动发 `reset` 清空服务端残留动作。
+
 ---
 
 ## 8. 产物
 
-`--record` 会在 `artifacts/pi05_records/<stem>/` 或 `artifacts/fastwam_records/<stem>/` 生成：
+`--record` 会在 `artifacts/pi05_records/<stem>/`、`artifacts/fastwam_records/<stem>/`
+或 `artifacts/fastwam_native_records/<stem>/` 生成：
 
 - `<stem>_videos.mp4`：三视角 + action/state 曲线
 - `<stem>_action_states.npz`：`actions`、`states`、`timestamps_s`、`action_names`、`state_names`
@@ -379,6 +484,11 @@ python run_fastwam_client.py \
 | 服务端报 `KeyError: 'state'` | openpi 期望 repack 后的 `state/images/prompt`；确认 spec 里 `payload_format: repacked` |
 | 服务端报 state 维度/键错误 | `state_space` / `image_layout` 与训练配置不一致；用 `--spec-only` 核对 |
 | FastWAM 预检失败 | 端口/路径不对，或服务端不是 FastWAM `/infer` 协议 |
+| `Native FastWAM handshake ... failed` | 端口上是 openpi 或 HTTP 服务，不是 `fastwam_serve.py`；核对端口/隧道 |
+| `Native FastWAM 'action' must be 32D` | 回 14D 说明连到了 HTTP `/infer`；回 2D chunk 说明连到了 openpi |
+| Native 推理超时 | 增大 `--request-timeout`；看服务端显存/队列；首次 chunk 推理最慢 |
+| Native 连接被 1011 关闭 | 服务端 `fastwam_serve.py` 处理器抛异常：看**服务器终端 traceback**。`KeyError: 'images'` = 服务器是旧版（< 92277d1，协议用 `input_image`），`git pull` 后重启；CUDA OOM = 显存不足/被占；否则核对 ckpt/stats/task。客户端会保存录制和 metrics 后以退出码 1 结束 |
+| 想在不动机器人的情况下复现 1011 | `probe_policy_server.py --kind fastwam-native --infer --instruction "..."`（零观测，一步推理） |
 | 夹爪方向相反/不动 | 检查 `--state-gripper` / `--action-gripper`，必要时 `--gripper-effort`、`--gripper_threshold` |
 | 动作抖动 | 用 `streaming` 并调大 `--min-smooth-steps`、调小 `--latency-k` |
 | 推理等待导致动作停顿 | 实测单次推理 1.15–1.55 s；把 `--chunk-size` 提到 16（覆盖 1.6 s）或降低 `--fps`；看 metrics 的 `empty_action_polls` |

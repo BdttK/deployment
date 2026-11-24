@@ -102,12 +102,19 @@ python run_pi05_client.py --host <ip> --port 8001 \
 
 ## 3. FastWAM 上线
 
-> 当前客户端对应比赛环境的 FastWAM HTTP 服务（`POST /infer`，14D action）。
-> 若服务器跑的是 `BdttK/FastWAM` 原生 `fastwam_serve.py`（msgpack WebSocket，
-> 通常是 :8001 或你启动时指定的端口；32D action），不要使用本节命令，需先补原生客户端。
-> 注意当前 openpi 已占用 8001，两个服务不要抢同一端口。
+FastWAM 有两个互不兼容的服务端协议，先确认服务器上跑的是哪个：
 
-### 服务器
+| 服务端 | 协议 | 端口 | 客户端 |
+| --- | --- | --- | --- |
+| 比赛环境 `scripts/server.py` | HTTP `POST /infer` | 8765 | `run_fastwam_client.py` |
+| `BdttK/FastWAM` `scripts/fastwam_serve.py` | msgpack WebSocket，有状态 | 8001 | `run_fastwam_native_client.py` |
+
+> 注意 openpi 常用 8001，和原生 FastWAM 默认端口冲突；两个服务不要抢同一端口。
+> 客户端连错协议会在预检/握手阶段直接报错。
+
+### 3.1 比赛 HTTP 服务（`POST /infer`）
+
+#### 服务器
 
 ```bash
 cd <fastwam_repo>
@@ -116,7 +123,7 @@ python scripts/server.py \
     --port 8765
 ```
 
-### 控制端
+#### 控制端
 
 ```bash
 # 1) 空 payload 预检
@@ -137,6 +144,51 @@ python run_fastwam_client.py --host <ip> --port 8765 \
     --rollout-steps 200 --record
 ```
 
+### 3.2 原生 WebSocket 服务（`fastwam_serve.py`）
+
+#### 服务器
+
+```bash
+cd /root/gk/FastWAM          # 本机参考副本：/home/lee/gk/FastWAM
+conda activate fastwam
+python scripts/fastwam_serve.py \
+    --ckpt checkpoints/fastwam_cobotmagic_20261120/model.pt \
+    --stats checkpoints/fastwam_cobotmagic_20261120/dataset_stats.json \
+    --task cobotmagic \
+    --device cuda:0 \
+    --host 0.0.0.0 --port 8001 \
+    --num-inference-steps 10 \
+    --replan-steps 8
+```
+
+权重/Wan 组件/ActionDiT backbone 的一次性准备见 FastWAM 仓库
+`docs/cobotmagic_fastwam_inference.md`。chunk 长度、去噪步数、重规划间隔都是服务端
+参数；客户端只负责逐帧发观测、收一步 32D 动作。
+
+#### 控制端
+
+```bash
+# 1) 只看 spec
+python run_fastwam_native_client.py --spec-only
+
+# 2) reset 握手 + 一帧零观测
+python scripts/probe_policy_server.py --kind fastwam-native --host <ip> --port 8001 \
+    --infer --instruction "<训练指令原文>"
+
+# 3) 连硬件但不下发动作
+python run_fastwam_native_client.py --host <ip> --port 8001 \
+    --instruction "<训练指令原文>" --dry-run
+
+# 4) 正式运行（10 Hz）
+python run_fastwam_native_client.py --host <ip> --port 8001 \
+    --instruction "<训练指令原文>" \
+    --fps 10 --rollout-steps 200 --record
+```
+
+- `--instruction` 默认是 items-handover 训练指令；训练用什么就发什么。
+- 原生服务端有状态，只支持 `chunk_sync`；客户端每步串行调用 `select_action`。
+- 中断后客户端自动 `reset`，清掉服务端队列里剩下的动作。
+
 ---
 
 ## 4. 参数速查
@@ -150,14 +202,18 @@ python run_fastwam_client.py --host <ip> --port 8765 \
 | 夹爪方向反 | 检查训练数据夹爪语义；`policy` vs `meters` vs `old` |
 | 手臂动作过大 | 降低 `--joint-speed-percent`（默认 50） |
 | 单次推理超时 | FastWAM `--request-timeout 300`；检查服务端显存 |
+| FastWAM 原生 chunk 边界卡顿 | 增大服务端 `--replan-steps` 或降低 `--num-inference-steps` |
+| FastWAM 原生握手失败 | 端口上是 openpi/HTTP，不是 `fastwam_serve.py`；核对端口与隧道 |
+| FastWAM 原生被 1011 断开 | 服务端处理器抛异常：看服务器终端 traceback；常见显存不足 / ckpt-stats 不匹配 |
 
 ---
 
 ## 5. 正式运行前检查清单
 
 - [ ] `python -m unittest discover -s tests -v` 全绿
-- [ ] `probe_policy_server.py` 两种模式均 `infer_ok`
+- [ ] `probe_policy_server.py` 对应模式均 `infer_ok`（pi05 / fastwam / fastwam-native）
 - [ ] `--dry-run` 的 `first_action` 量纲正常（关节 rad，夹爪 0–1）
+- [ ] FastWAM 原生：dry-run 的关节指令与当前关节量级/方向一致（绝对 vs 增量）
 - [ ] 初始位姿 `--init-joints` 与训练数据首帧接近
 - [ ] 急停可达；现场无人进入机械臂工作空间
 - [ ] `--record` 开启，便于复盘

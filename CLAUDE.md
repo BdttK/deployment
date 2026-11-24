@@ -20,16 +20,19 @@
   `openpi` / `torch` / `lerobot`。
   已按 `BdttK/openpi` 的 `pi05_piper` 对齐：32D state、CHW 图像、14D 动作、
   默认执行 chunk 前 8 步、10 Hz；服务端命令见 `docs/deployment.md`。
-- **FastWAM**：当前 `run_fastwam_client.py` 实现的是比赛环境的 HTTP `POST /infer`
-  （32D proprio、14D action）。用户服务器上若是 `BdttK/FastWAM` 原生
-  `fastwam_serve.py`（msgpack WebSocket :8001、32D action），需另写原生客户端，
-  不要混用协议。
+- **FastWAM** 有两个**互不兼容**的客户端，不要混用协议：
+  - `run_fastwam_client.py` / `clients/fastwam.py`：比赛环境 HTTP `POST /infer`
+    （32D proprio、14D action chunk、默认 :8765）。
+  - `run_fastwam_native_client.py` / `clients/fastwam_native.py`：`BdttK/FastWAM`
+    原生 `fastwam_serve.py`（msgpack WebSocket、默认 :8001、有状态逐帧
+    reset/select_action、每次回一步 32D，客户端抽 14D 关节+夹爪）。
+  - 两者都在连硬件前做协议预检，连错服务端直接报错。
 - 模型权重与推理服务在用户自己的 GPU 服务器上，通过 `--host/--port` 连接。
   机器人控制端只运行本目录代码。
 
 ## 开发约定
 
-- 改动后运行：`PYTHONPATH=. python -m unittest discover -s tests -v`（当前 23 项）。
+- 改动后运行：`PYTHONPATH=. python -m unittest discover -s tests -v`（当前 33 项）。
 - 无真机/权重时，用 `scripts/mock_policy_server.py` + `scripts/probe_policy_server.py` 验证链路。
 - 协议细节以 `docs/protocols.md` 为准；服务端/客户端维度不一致时先改 policy spec，不要改硬件层量纲。
 - 部署端 Python 依赖见 `requirements.txt`；`piper_sdk`/`pyrealsense2` 只有机器人控制端需要。

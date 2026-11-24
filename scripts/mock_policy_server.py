@@ -8,6 +8,9 @@ real GPU server.
     # FastWAM HTTP protocol on :8765
     python scripts/mock_policy_server.py --kind fastwam
 
+    # FastWAM native msgpack WebSocket protocol on :8001
+    python scripts/mock_policy_server.py --kind fastwam-native
+
     # OpenPI websocket protocol on :8000
     python scripts/mock_policy_server.py --kind pi05
 
@@ -18,6 +21,7 @@ Then, from another terminal::
 
     python scripts/probe_policy_server.py --kind pi05 --infer --prompt "test"
     python scripts/probe_policy_server.py --kind fastwam --infer --prompt "test"
+    python scripts/probe_policy_server.py --kind fastwam-native --infer --instruction "test"
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ if str(DEPLOY_ROOT) not in sys.path:
     sys.path.insert(0, str(DEPLOY_ROOT))
 
 from clients import msgpack_numpy  # noqa: E402
+from clients.fastwam_native import pack_message, unpack_message  # noqa: E402
 
 
 def mock_action_chunk(horizon: int, action_dim: int) -> np.ndarray:
@@ -111,6 +116,86 @@ def start_fastwam_server(host: str = "127.0.0.1", port: int = 0, *, horizon: int
 
 
 # ---------------------------------------------------------------------------
+# FastWAM native (msgpack WebSocket, scripts/fastwam_serve.py)
+# ---------------------------------------------------------------------------
+
+NATIVE_IMAGE_KEYS = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+
+
+def mock_native_action(state: np.ndarray | None = None) -> np.ndarray:
+    """One plausible 32D action in the dataset layout (2 arms x 16)."""
+    action = np.zeros(32, dtype=np.float32)
+    if state is not None:
+        state = np.asarray(state, dtype=np.float32).reshape(-1)
+        if state.size == 32:
+            action[:6] = state[:6] + 0.001
+            action[16:22] = state[16:22] + 0.001
+    rot6d_identity = np.array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    for base in (0, 16):
+        action[base + 7 : base + 10] = 0.0
+        action[base + 10 : base + 16] = rot6d_identity
+        action[base + 6] = 0.5
+    return action
+
+
+def make_fastwam_native_handler():
+    def handler(ws: Any) -> None:
+        try:
+            for message in ws:
+                msg = unpack_message(message)
+                if not isinstance(msg, dict):
+                    ws.send(pack_message({"error": "message must be a mapping"}))
+                    continue
+                message_type = msg.get("type")
+                if message_type == "reset":
+                    ws.send(pack_message({"ok": True}))
+                    continue
+                if message_type != "select_action":
+                    ws.send(pack_message({"error": f"unknown message type {message_type!r}"}))
+                    continue
+
+                images = msg.get("images")
+                if not isinstance(images, dict):
+                    ws.send(pack_message({"error": "`images` must be an object"}))
+                    continue
+                missing = [key for key in NATIVE_IMAGE_KEYS if key not in images]
+                if missing:
+                    ws.send(pack_message({"error": f"missing images {missing}"}))
+                    continue
+                bad_image = [
+                    key
+                    for key, image in images.items()
+                    if np.asarray(image).ndim != 3 or np.asarray(image).shape[-1] != 3
+                ]
+                if bad_image:
+                    ws.send(pack_message({"error": f"images must be HWC RGB uint8: {bad_image}"}))
+                    continue
+                state = msg.get("state")
+                if state is None or np.asarray(state).size != 32:
+                    ws.send(pack_message({"error": "`state` must be a 32D vector"}))
+                    continue
+                task = msg.get("task")
+                if not isinstance(task, str) or not task.strip():
+                    ws.send(pack_message({"error": "`task` (instruction) must be a non-empty string"}))
+                    continue
+
+                ws.send(pack_message({"action": mock_native_action(np.asarray(state))}))
+        except Exception:
+            return
+
+    return handler
+
+
+def start_fastwam_native_server(host: str = "127.0.0.1", port: int = 0):
+    from websockets.sync.server import serve
+
+    server = serve(make_fastwam_native_handler(), host, port, compression=None, max_size=None)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, int(server.socket.getsockname()[1])
+
+
+# ---------------------------------------------------------------------------
 # OpenPI websocket
 # ---------------------------------------------------------------------------
 
@@ -179,10 +264,11 @@ def start_pi05_server(host: str = "127.0.0.1", port: int = 0, *, horizon: int = 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--kind", choices=["pi05", "fastwam", "both"], required=True)
+    parser.add_argument("--kind", choices=["pi05", "fastwam", "fastwam-native", "both"], required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--pi05-port", type=int, default=8000)
     parser.add_argument("--fastwam-port", type=int, default=8765)
+    parser.add_argument("--fastwam-native-port", type=int, default=8001)
     parser.add_argument("--pi05-horizon", type=int, default=50)
     parser.add_argument("--fastwam-horizon", type=int, default=32)
     parser.add_argument("--action-dim", type=int, default=14)
@@ -198,6 +284,10 @@ def main() -> None:
     if args.kind in {"fastwam", "both"}:
         server, thread, port = start_fastwam_server(args.host, args.fastwam_port, horizon=args.fastwam_horizon)
         print(f"Mock FastWAM HTTP server listening on http://{args.host}:{port}/infer", flush=True)
+        stop_events.append((server, thread))
+    if args.kind == "fastwam-native":
+        server, thread, port = start_fastwam_native_server(args.host, args.fastwam_native_port)
+        print(f"Mock FastWAM native websocket server listening on ws://{args.host}:{port}", flush=True)
         stop_events.append((server, thread))
 
     print("Press Ctrl-C to stop.", flush=True)

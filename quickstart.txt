@@ -11,3 +11,19 @@
     --joint-speed-percent 20 \
     --rollout-steps 0 \
 
+
+
+
+
+ cd /home/lee/gk/deployment
+ source .venv/bin/activate
+ python run_fastwam_native_client.py \
+      --host 127.0.0.1 --port 8001 \
+      --instruction "Pick up the pen, hand it over to the other arm and then place it in to the
+  pen holder" \
+      --fps 10 --rollout-steps 600 --record
+
+# 如果服务端不在同一局域网，先在另一个终端起隧道并保持不断
+ssh -o ProxyCommand='nc -X connect -x 127.0.0.1:7897 %h %p' -p 10500 -N \
+    -L 8001:127.0.0.1:8001 -o ServerAliveInterval=15 root@js4.blockelite.cn
+
