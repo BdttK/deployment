@@ -244,10 +244,11 @@ def build_select_action_message(
     instruction: str | None,
     spec: FastWAMNativePolicySpec,
     state_gripper_encoding: StateGripperEncoding = "policy",
+    fps: float | None = None,
 ) -> dict[str, Any]:
     if instruction is None or not str(instruction).strip():
         raise ValueError("Native FastWAM select_action requires a non-empty instruction (`task`)")
-    return {
+    message: dict[str, Any] = {
         "type": "select_action",
         "images": build_native_images(snapshot, spec),
         "state": build_native_state(
@@ -257,6 +258,11 @@ def build_select_action_message(
         ),
         "task": str(instruction).strip(),
     }
+    if fps is not None and float(fps) > 0.0:
+        # Optional hint used by RTC servers to size the action prefix to the
+        # measured inference latency. Older servers ignore unknown keys.
+        message["fps"] = float(fps)
+    return message
 
 
 def extract_joint_gripper_action(
@@ -304,13 +310,19 @@ class FastWAMNativePolicyClient:
         self.connect_retry_s = max(0.05, float(connect_retry_s))
         self.websocket: websockets.sync.client.ClientConnection | None = None
         self.metadata: dict[str, Any] = {}
+        self.server_rtc: bool | None = None
         self.websocket = self._open()
         try:
             self.reset()
         except Exception:
             self.close()
             raise
-        self.metadata = {"server": "fastwam-native", "protocol": FASTWAM_NATIVE_PROTOCOL, "uri": self.uri}
+        self.metadata = {
+            "server": "fastwam-native",
+            "protocol": FASTWAM_NATIVE_PROTOCOL,
+            "uri": self.uri,
+            "rtc": bool(self.server_rtc),
+        }
 
     # -- connection --------------------------------------------------------
     def _open(self) -> websockets.sync.client.ClientConnection:
@@ -410,7 +422,13 @@ class FastWAMNativePolicyClient:
                 "This is not a BdttK/FastWAM fastwam_serve.py server (openpi sends server metadata "
                 "on connect; the competition FastWAM service speaks HTTP /infer)."
             )
-        return {"ok": True, "protocol": FASTWAM_NATIVE_PROTOCOL, "uri": self.uri}
+        self.server_rtc = bool(response.get("rtc", False))
+        return {
+            "ok": True,
+            "protocol": FASTWAM_NATIVE_PROTOCOL,
+            "uri": self.uri,
+            "rtc": self.server_rtc,
+        }
 
     def select_action(self, message: dict[str, Any]) -> np.ndarray:
         response = self._roundtrip(message)
@@ -454,6 +472,7 @@ class FastWAMNativePiperClient(SlaiPiperClient):
         gripper_lower: float | None = None,
         gripper_upper: float | None = None,
         instruction: str | None = None,
+        control_hz: float | None = None,
         state_gripper_encoding: StateGripperEncoding = "policy",
         action_gripper_encoding: ActionGripperEncoding = "policy",
     ) -> None:
@@ -465,6 +484,7 @@ class FastWAMNativePiperClient(SlaiPiperClient):
             connect_timeout_s=connect_timeout_s,
         )
         self.instruction = instruction
+        self.control_hz = None if control_hz is None else float(control_hz)
         try:
             super().__init__(
                 spec=spec,
@@ -497,6 +517,7 @@ class FastWAMNativePiperClient(SlaiPiperClient):
             instruction=instruction,
             spec=self.spec,
             state_gripper_encoding=self.state_gripper_encoding,
+            fps=self.control_hz,
         )
 
     def infer_actions(

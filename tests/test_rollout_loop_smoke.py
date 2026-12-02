@@ -155,6 +155,38 @@ class RolloutLoopSmokeTest(unittest.TestCase):
         self.assertEqual(len(robot.left.calls), 16)
         self.assertTrue(np.isfinite(robot.left.calls[-1]).all())
 
+    def test_streaming_rtc_loop_commands_joints(self) -> None:
+        client = self._client()
+        robot = FakeRobot()
+        spec = client.spec
+        metrics = run_temporal_smoothing_rollout(
+            client=client,
+            source=FakeSource(),
+            robot=robot,
+            spec=spec,
+            prompt="test",
+            rollout_steps=16,
+            chunk_size=8,
+            fps=50.0,
+            inference_rate=50.0,
+            latency_k=0,
+            min_smooth_steps=2,
+            buffer_max_chunks=4,
+            rtc_enabled=True,
+            rtc_guidance_weight=0.5,
+            rtc_margin_steps=1,
+            rtc_blend_steps=2,
+            rtc_initial_infer_seconds=0.05,
+            recorder=None,
+            state_builder=state_builder,
+        )
+        self.assertFalse(metrics.interrupted)
+        self.assertEqual(metrics.executed_steps, 16)
+        self.assertTrue(metrics.rtc_enabled)
+        self.assertGreater(metrics.rtc_chunks, 0)
+        self.assertGreater(len(metrics.rtc_prefix_steps), 0)
+        self.assertEqual(len(robot.left.calls), 16)
+
     def test_recording_schema_matches_pi05_contract(self) -> None:
         client = self._client()
         schema = make_slai_recording_schema(client.spec, "joints")

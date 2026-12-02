@@ -132,13 +132,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--execution-mode",
         choices=["streaming", "chunk_sync"],
-        default="chunk_sync",
-        help="streaming uses async inference + temporal chunk-wise smoothing; chunk_sync is the blocking loop.",
+        default="streaming",
+        help="streaming uses async inference + temporal chunk-wise smoothing (and RTC when "
+        "available); chunk_sync is the blocking loop.",
     )
     parser.add_argument("--inference-rate", type=float, default=None, help="Streaming policy request frequency in Hz; default from config.")
     parser.add_argument("--latency-k", type=int, default=None, help="Max prefix actions to trim from a fresh chunk; default from config.")
     parser.add_argument("--min-smooth-steps", type=int, default=None, help="Minimum old-tail length for overlap smoothing; default from config.")
     parser.add_argument("--buffer-max-chunks", type=int, default=None, help="Action buffer chunk cap; default from config.")
+    parser.add_argument(
+        "--rtc",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Real-Time Chunking: send the actions this client will execute during inference as "
+        "a prefix so the server generates a continuous chunk. 'auto' enables it when the "
+        "server advertises RTC support (serve_policy.py prints `rtc: true`). Requires streaming.",
+    )
+    parser.add_argument("--rtc-guidance-weight", type=float, default=0.5, help="RTC soft-prefix guidance strength in [0, 1]; 1 = hard freeze (default: %(default)s).")
+    parser.add_argument("--rtc-margin-steps", type=int, default=1, help="Extra actions added to the estimated inference delay (default: %(default)s).")
+    parser.add_argument("--rtc-blend-steps", type=int, default=2, help="Crossfade steps when the real delay exceeded the conditioned prefix (default: %(default)s).")
+    parser.add_argument("--rtc-initial-infer-seconds", type=float, default=0.3, help="Inference-duration estimate used before the first measurement (default: %(default)s).")
     parser.add_argument("--metrics-json", default=None, help="Optional path to save rollout timing metrics as JSON.")
     parser.add_argument("--record", action="store_true", help="Record cameras, actions, and states into one deploy video.")
     parser.add_argument("--save-sep", action="store_true", help="Save one raw-camera video per recording camera; requires --record.")
@@ -202,6 +215,14 @@ def run_once(args: argparse.Namespace) -> None:
         raise ValueError("--gripper_threshold cannot be combined with --gripper_lower/--gripper_upper")
     if args.inference_rate is not None and args.inference_rate < 0.0:
         raise ValueError("--inference-rate must be non-negative")
+    if not 0.0 <= args.rtc_guidance_weight <= 1.0:
+        raise ValueError("--rtc-guidance-weight must be in [0, 1]")
+    if args.rtc_margin_steps < 0:
+        raise ValueError("--rtc-margin-steps must be non-negative")
+    if args.rtc_blend_steps < 0:
+        raise ValueError("--rtc-blend-steps must be non-negative")
+    if args.rtc_initial_infer_seconds < 0.0:
+        raise ValueError("--rtc-initial-infer-seconds must be non-negative")
 
     print(json.dumps({"prompt": {"value": prompt}}, indent=2), flush=True)
 
@@ -222,6 +243,38 @@ def run_once(args: argparse.Namespace) -> None:
     apply_arm_gripper_overrides(client, args)
     server_metadata = client.get_server_metadata()
     print(json.dumps({"server_metadata": server_metadata}, indent=2), flush=True)
+    advertised_rtc = bool(server_metadata.get("rtc")) if isinstance(server_metadata, dict) else False
+    rtc_enabled = args.rtc == "on" or (args.rtc == "auto" and advertised_rtc)
+    if args.rtc == "on" and not advertised_rtc:
+        print(
+            "Warning: --rtc on but the server did not advertise RTC support; "
+            "the request will fail if the server is an unmodified serve_policy.py. "
+            "Use --rtc auto/off for compatibility.",
+            flush=True,
+        )
+    if rtc_enabled and args.execution_mode != "streaming":
+        print(
+            "Warning: RTC requires --execution-mode streaming (it needs to execute actions "
+            "while inference runs); disabling RTC for chunk_sync.",
+            flush=True,
+        )
+        rtc_enabled = False
+    print(
+        json.dumps(
+            {
+                "rtc": {
+                    "requested": args.rtc,
+                    "server_advertised": advertised_rtc,
+                    "enabled": rtc_enabled,
+                    "guidance_weight": args.rtc_guidance_weight,
+                    "margin_steps": args.rtc_margin_steps,
+                    "blend_steps": args.rtc_blend_steps,
+                }
+            },
+            indent=2,
+        ),
+        flush=True,
+    )
     state_builder = lambda snapshot, policy_spec: build_slai_recording_state(
         snapshot,
         policy_spec,
@@ -340,6 +393,7 @@ def run_once(args: argparse.Namespace) -> None:
                         "latency_k": latency_k if args.execution_mode == "streaming" else None,
                         "min_smooth_steps": min_smooth_steps if args.execution_mode == "streaming" else None,
                         "buffer_max_chunks": buffer_max_chunks if args.execution_mode == "streaming" else None,
+                        "rtc": rtc_enabled,
                         "joint_speed_percent": args.joint_speed_percent,
                         "ee_speed_percent": args.ee_speed_percent,
                         "gripper_threshold": args.gripper_threshold,
@@ -377,6 +431,11 @@ def run_once(args: argparse.Namespace) -> None:
                 latency_k=latency_k,
                 min_smooth_steps=min_smooth_steps,
                 buffer_max_chunks=buffer_max_chunks,
+                rtc_enabled=rtc_enabled,
+                rtc_guidance_weight=args.rtc_guidance_weight,
+                rtc_margin_steps=args.rtc_margin_steps,
+                rtc_blend_steps=args.rtc_blend_steps,
+                rtc_initial_infer_seconds=args.rtc_initial_infer_seconds,
                 recorder=record_sink,
                 saved_actions=saved_actions,
                 log_chunk=log_chunk,

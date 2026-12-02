@@ -242,6 +242,7 @@ def build_policy_payload(
     prompt: str | None,
     spec: PiperPolicySpec,
     state_gripper_encoding: StateGripperEncoding = "policy",
+    rtc: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if prompt is None:
         raise ValueError("OpenPI policy payload requires a prompt")
@@ -265,11 +266,18 @@ def build_policy_payload(
         payload: dict[str, Any] = {"observation.state": state, "prompt": prompt}
         for image_id, dataset_key in spec.image_key_map.items():
             payload[dataset_key] = images[image_id]
+        if rtc is not None:
+            payload["rtc"] = rtc
         return payload
 
     # openpi serve_policy.py applies data_transforms directly; the config's
     # repack transform is NOT part of the serving pipeline.
-    return {"state": state, "images": images, "prompt": prompt}
+    payload = {"state": state, "images": images, "prompt": prompt}
+    if rtc is not None:
+        # Real-Time Chunking request: actions the client will execute while this
+        # inference is in flight; the server conditions the new chunk on them.
+        payload["rtc"] = rtc
+    return payload
 
 
 class OpenPiPiperClient(SlaiPiperClient):
@@ -307,12 +315,14 @@ class OpenPiPiperClient(SlaiPiperClient):
         )
 
     def build_payload(self, snapshot: RobotSnapshot, prompt: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        rtc = kwargs.pop("rtc", None)
         del kwargs
         return build_policy_payload(
             snapshot,
             prompt=prompt,
             spec=self.spec,
             state_gripper_encoding=self.state_gripper_encoding,
+            rtc=rtc,
         )
 
 

@@ -234,6 +234,20 @@ def make_pi05_handler(horizon: int = 50, action_dim: int = 14, metadata: dict[st
                 if len(state) != 32:
                     ws.send(f"error: expected 32D state, got {len(state)}")
                     continue
+                rtc = obs.get("rtc")
+                if rtc is not None:
+                    # Validate the RTC request shape like the real openpi server does.
+                    if not isinstance(rtc, dict) or "action_prefix" not in rtc:
+                        ws.send("error: rtc must be a dict with action_prefix")
+                        continue
+                    prefix = np.asarray(rtc["action_prefix"])
+                    if prefix.ndim != 2 or prefix.shape[-1] != action_dim:
+                        ws.send(f"error: rtc action_prefix must be (K, {action_dim}), got {prefix.shape}")
+                        continue
+                    guidance = float(rtc.get("guidance_weight", 0.5))
+                    if not 0.0 <= guidance <= 1.0:
+                        ws.send("error: rtc guidance_weight must be in [0, 1]")
+                        continue
                 ws.send(
                     msgpack_numpy.packb(
                         {

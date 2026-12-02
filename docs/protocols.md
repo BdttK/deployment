@@ -36,12 +36,31 @@ Authorization: Api-Key <api_key>
 | `images.cam_left_wrist` | `uint8[3,H,W]` | 同上 |
 | `images.cam_right_wrist` | `uint8[3,H,W]` | 同上 |
 | `prompt` | `str` | 语言指令 |
+| `rtc` | `dict` | 可选，见 §1.2.1 |
 
 > 为什么不是 `observation.state` / `observation.images.*`：
 > openpi 的 `serve_policy.py` 调用 `create_trained_policy()` 时**不传**
 > 训练配置里的 repack transform，服务端直接执行 `PiperInputs`。
 > 因此客户端必须发送 repack 之后的键。`configs/policies/pi05_piper.yaml`
 > 的 `payload_format: repacked` 就是为此；`dataset` 仅用于会自行 repack 的旧服务端。
+
+#### 1.2.1 RTC（Real-Time Chunking）可选字段
+
+服务端 metadata 里带 `"rtc": true` 时，客户端可随每个请求发送：
+
+```python
+"rtc": {
+    "action_prefix": np.ndarray[float32, (K, 14)],  # 推理期间将要执行的上一 chunk 动作
+    "prefix_len": K,                                # 前 K 步被约束
+    "guidance_weight": 0.5,                         # 0..1，1 = 硬冻结
+}
+```
+
+服务端在流匹配去噪的每一步把 prefix 位置替换为“加噪后的干净 prefix”，并把
+这些位置的速度软性拉向 `noise - action_prefix`。返回 `actions` 中对前 K 步的
+预测与旧动作一致，客户端据此丢弃已执行的 K 步（实际执行步数）后继续执行新
+chunk，从而消除 chunk 边界的停顿/跳变。旧服务端不支持该字段，客户端默认
+`--rtc auto` 只在 metadata 声明支持时发送。
 
 **`pi05_piper`（BdttK/openpi）的实际约定**：
 
@@ -132,7 +151,7 @@ ws://<host>:<port>
 | 方向 | 报文 |
 | --- | --- |
 | client → server | `{"type": "reset"}` |
-| server → client | `{"ok": true}` |
+| server → client | `{"ok": true, "rtc": true}` |
 
 若端口上其实是 openpi（§1）或 HTTP 服务（§2），客户端会在握手阶段直接报
 协议错误，不会把错误的报文发到硬件链路里。
@@ -145,12 +164,12 @@ ws://<host>:<port>
 | `images` | `dict[str, uint8 HWC]` | 三路 **RGB** 原始帧，键名见 §6 |
 | `state` | `float32[32]` | 布局见 §4 |
 | `task` | `str` | 训练指令文本；服务端包成 `DEFAULT_PROMPT.format(task=...)` |
+| `fps` | `float` | 可选。控制频率，RTC 服务端用它把 prefix 长度换算成推理延迟步数 |
 
-服务端内部每 `--replan-steps` 次调用跑一次 chunk 推理（默认 8 步），其余调用
-直接返回队列里的下一个动作。所以客户端必须**串行、每控制步调用一次**（不能像
-§1 那样开异步推理线程并发请求，否则会打乱服务端队列）。chunk 长度
-（`num_frames-1`，默认 32）与 `--num-inference-steps` 都由服务端命令行决定，
-客户端不发送这两个参数。
+服务端（`--rtc`，默认开）在后台预取下一个 chunk，队列里剩余动作不足时提前推理；
+推理期间客户端继续执行队列里的动作，新 chunk 以这些动作为 prefix 做 inpainting
+条件化，到达后跳过推理期间已执行的动作，因此 chunk 边界不再停顿/跳变。
+`--no-rtc` 恢复旧行为：每 `--replan-steps` 次调用同步推理一次，调用会阻塞。
 
 ### 3.3 响应
 

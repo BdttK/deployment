@@ -226,6 +226,7 @@ def run_once(args: argparse.Namespace) -> None:
         gripper_lower=args.gripper_lower,
         gripper_upper=args.gripper_upper,
         instruction=instruction,
+        control_hz=args.fps,
         state_gripper_encoding=args.state_gripper,
         action_gripper_encoding=args.action_gripper,
     )

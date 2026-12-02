@@ -51,9 +51,15 @@
 
 - `chunk_sync`：同步推理，拿到一个 chunk 后逐帧执行，再请求下一个。实现简单、行为确定。
 - `streaming`：后台线程按 `--inference-rate` 持续推理，动作缓冲做时间维平滑
-  （`latency_k` / `min_smooth_steps` / `buffer_max_chunks`）。延迟更低、动作更连续，推荐实机使用。
-- FastWAM 原生协议只有 `chunk_sync`：服务端自己维护 chunk 队列，客户端必须逐帧串行
-  调用 `select_action`，不能并发推理。
+  （`latency_k` / `min_smooth_steps` / `buffer_max_chunks`）。延迟更低、动作更连续，
+  是 `run_pi05_client.py` 的默认模式。
+- **RTC（Real-Time Chunking）**：pi0.5 与原生 FastWAM 服务端均支持。RTC 把“推理期间
+  客户端正在执行的动作”作为 prefix 对去噪做 inpainting/软引导，新 chunk 与旧 chunk 在
+  边界处连续；服务端后台预取，客户端不再停顿等推理。pi0.5 客户端默认 `--rtc auto`
+  （服务端 metadata 声明支持时启用），FastWAM 原生服务端默认 `--rtc`，可用 `--no-rtc`
+  退回旧行为。
+- FastWAM 原生协议客户端仍只有 `chunk_sync` 循环：新版服务端内部异步预取，每次
+  `select_action` 立即返回，客户端逐帧串行调用即可。
 
 ---
 
@@ -490,7 +496,7 @@ python run_fastwam_native_client.py --host 127.0.0.1 --port 8001 \
 | Native 连接被 1011 关闭 | 服务端 `fastwam_serve.py` 处理器抛异常：看**服务器终端 traceback**。`KeyError: 'images'` = 服务器是旧版（< 92277d1，协议用 `input_image`），`git pull` 后重启；CUDA OOM = 显存不足/被占；否则核对 ckpt/stats/task。客户端会保存录制和 metrics 后以退出码 1 结束 |
 | 想在不动机器人的情况下复现 1011 | `probe_policy_server.py --kind fastwam-native --infer --instruction "..."`（零观测，一步推理） |
 | 夹爪方向相反/不动 | 检查 `--state-gripper` / `--action-gripper`，必要时 `--gripper-effort`、`--gripper_threshold` |
-| 动作抖动 | 用 `streaming` 并调大 `--min-smooth-steps`、调小 `--latency-k` |
+| 动作抖动 | pi0.5：默认 `streaming` + `--rtc auto`；非 RTC 路径调大 `--min-smooth-steps`、调小 `--latency-k` |
 | 推理等待导致动作停顿 | 实测单次推理 1.15–1.55 s；把 `--chunk-size` 提到 16（覆盖 1.6 s）或降低 `--fps`；看 metrics 的 `empty_action_polls` |
 | 超时 | 提高 `--request-timeout`（FastWAM）或检查服务端显存/排队 |
 

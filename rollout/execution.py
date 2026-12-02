@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import math
 import threading
 import time
 from typing import Any, Callable, Literal
@@ -32,6 +33,10 @@ class RolloutMetrics:
     rollout_started_at_s: float = field(default_factory=time.monotonic)
     interrupted: bool = False
     stop_reason: str | None = None
+    rtc_enabled: bool = False
+    rtc_chunks: int = 0
+    rtc_prefix_steps: list[int] = field(default_factory=list)
+    rtc_underrun_steps: int = 0
 
     def record_inference(self, seconds: float) -> None:
         self.inferred_chunks += 1
@@ -77,6 +82,12 @@ class RolloutMetrics:
             "command_seconds": self.stats(self.command_seconds),
             "interrupted": self.interrupted,
             "stop_reason": self.stop_reason,
+            "rtc": {
+                "enabled": self.rtc_enabled,
+                "chunks": self.rtc_chunks,
+                "prefix_steps": self.stats([float(v) for v in self.rtc_prefix_steps]),
+                "underrun_steps": self.rtc_underrun_steps,
+            },
         }
 
 
@@ -316,6 +327,11 @@ def run_temporal_smoothing_rollout(
     latency_k: int,
     min_smooth_steps: int,
     buffer_max_chunks: int,
+    rtc_enabled: bool = False,
+    rtc_guidance_weight: float = 0.5,
+    rtc_margin_steps: int = 1,
+    rtc_blend_steps: int = 2,
+    rtc_initial_infer_seconds: float = 0.3,
     record_steps: int | None = None,
     recorder: Any | None = None,
     saved_actions: list[np.ndarray] | None = None,
@@ -324,7 +340,7 @@ def run_temporal_smoothing_rollout(
     initial_snapshot: Any | None = None,
     state_builder: ConfiguredStateBuilder | None = None,
 ) -> RolloutMetrics:
-    metrics = RolloutMetrics(execution_mode="streaming")
+    metrics = RolloutMetrics(execution_mode="streaming", rtc_enabled=bool(rtc_enabled))
     total_record_steps = resolve_record_steps(rollout_steps, record_steps)
     policy_steps = resolve_policy_steps(rollout_steps, total_record_steps)
     buffer = StreamActionBuffer(
@@ -339,11 +355,48 @@ def run_temporal_smoothing_rollout(
         with capture_lock:
             return source.capture_snapshot()
 
+    def expected_delay_steps() -> int:
+        """Actions expected to be executed while one inference is in flight."""
+        if fps <= 0.0:
+            return 1
+        recent = metrics.inference_seconds[-5:]
+        estimate_s = float(np.median(np.asarray(recent, dtype=np.float64))) if recent else rtc_initial_infer_seconds
+        return max(1, int(math.ceil(estimate_s * fps)) + max(0, int(rtc_margin_steps)))
+
     def infer_from_snapshot(snapshot: Any, chunk_index: int) -> int:
         inference_start_s = time.monotonic()
-        actions = trim_chunk(client.infer_actions(snapshot, prompt=prompt), chunk_size)
+        request_step = metrics.executed_steps
+        rtc_payload: dict[str, Any] | None = None
+        prefix_steps = 0
+        if rtc_enabled:
+            # RTC prefix = the actions the executor will consume during this request.
+            # The server conditions the new chunk on them, so when it arrives the
+            # executor can continue at the same point in the plan without a jump.
+            prefix = buffer.peek_actions(expected_delay_steps(), pad_last=True)
+            if prefix is not None and len(prefix) > 0:
+                prefix_steps = len(prefix)
+                rtc_payload = {
+                    "action_prefix": np.asarray(prefix, dtype=np.float32),
+                    "prefix_len": prefix_steps,
+                    "guidance_weight": float(rtc_guidance_weight),
+                }
+        actions = trim_chunk(
+            client.infer_actions(snapshot, prompt=prompt, rtc=rtc_payload), chunk_size
+        )
         if len(actions) > 0:
-            buffer.integrate_new_chunk(actions, max_k=latency_k, min_m=min_smooth_steps)
+            if rtc_enabled:
+                consumed_steps = max(0, int(metrics.executed_steps) - request_step)
+                # If the real delay overran the conditioned prefix, crossfade from the
+                # last executed action; otherwise the new chunk already matches it.
+                blend_steps = rtc_blend_steps if consumed_steps > prefix_steps else 0
+                inserted = buffer.integrate_rtc_chunk(
+                    actions, consumed_steps, blend_steps=blend_steps
+                )
+                if inserted:
+                    metrics.rtc_chunks += 1
+                    metrics.rtc_prefix_steps.append(prefix_steps)
+            else:
+                buffer.integrate_new_chunk(actions, max_k=latency_k, min_m=min_smooth_steps)
             metrics.record_inference(time.monotonic() - inference_start_s)
             if log_chunk is not None:
                 log_chunk(chunk_index, len(actions), metrics.executed_steps, actions[0])
@@ -385,6 +438,10 @@ def run_temporal_smoothing_rollout(
             action = buffer.pop_next_action()
             if action is None:
                 metrics.empty_action_polls += 1
+                if rtc_enabled and metrics.executed_steps > 0:
+                    # The queue ran dry before the next chunk arrived; this is the
+                    # only remaining source of a visible stall under RTC.
+                    metrics.rtc_underrun_steps += 1
                 if (
                     metrics.executed_steps == 0
                     and time.monotonic() - wait_start_s > first_action_timeout_s

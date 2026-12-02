@@ -79,11 +79,66 @@ class StreamActionBuffer:
         with self.lock:
             if len(self.cur_chunk) == 0:
                 return None
-            if len(self.cur_chunk) == 1:
-                self.last_action = np.asarray(self.cur_chunk[0], dtype=float).copy()
             act = np.asarray(self.cur_chunk.popleft(), dtype=float)
+            # Keep the most recently executed action; RTC uses it as the anchor
+            # when a new chunk arrives late or the queue ran dry.
+            self.last_action = act.copy()
             self.k += 1
             return act
+
+    def peek_actions(self, count: int, *, pad_last: bool = True) -> np.ndarray | None:
+        """Return the next ``count`` queued actions without consuming them.
+
+        With ``pad_last=True`` the last queued action is repeated if the queue is
+        shorter than ``count``; that is exactly the set of actions the client is
+        expected to execute while the next inference is in flight.
+        """
+        with self.lock:
+            if not self.cur_chunk:
+                return None
+            count = max(1, int(count))
+            items = [np.asarray(a, dtype=float).copy() for a in list(self.cur_chunk)[:count]]
+            if pad_last and len(items) < count:
+                items.extend([items[-1].copy() for _ in range(count - len(items))])
+            return np.stack(items, axis=0)
+
+    def remaining(self) -> int:
+        with self.lock:
+            return len(self.cur_chunk)
+
+    def integrate_rtc_chunk(
+        self,
+        actions_chunk: np.ndarray,
+        consumed_steps: int,
+        *,
+        blend_steps: int = 0,
+    ) -> bool:
+        """Insert a chunk that was RTC-conditioned on the actions already executed.
+
+        ``consumed_steps`` actions of this chunk were executed (or superseded) while
+        inference ran, so they are dropped; the new queue starts at the first action
+        that still lies in the future.  ``blend_steps`` linearly crossfades from the
+        last executed action when the real delay exceeded the conditioned prefix.
+        Returns ``True`` when the chunk was used.
+        """
+        chunk = np.asarray(actions_chunk, dtype=float)
+        if chunk.ndim != 2 or len(chunk) == 0:
+            return False
+        with self.lock:
+            consumed = max(0, min(int(consumed_steps), len(chunk)))
+            if consumed >= len(chunk):
+                # The whole chunk is already in the past; keep whatever is queued.
+                return False
+            new_actions = [chunk[i].copy() for i in range(consumed, len(chunk))]
+            n = min(max(0, int(blend_steps)), len(new_actions))
+            if n > 0 and self.last_action is not None:
+                anchor = np.asarray(self.last_action, dtype=float)
+                for i in range(n):
+                    alpha = float(i + 1) / float(n + 1)
+                    new_actions[i] = (1.0 - alpha) * anchor + alpha * new_actions[i]
+            self.cur_chunk = deque(new_actions, maxlen=None)
+            self.k = 0
+            return True
 
     def has_any(self) -> bool:
         with self.lock:

@@ -96,6 +96,12 @@ python run_pi05_client.py --host <ip> --port 8001 \
     --rollout-steps 200 --record
 ```
 
+`--execution-mode streaming` 现在是默认值；服务端 metadata 带 `"rtc": true`
+时客户端自动启用 RTC（`--rtc auto`），消除 chunk 边界的停顿/跳变。
+若推理较慢导致队列偶尔见底（metrics 里 `rtc.underrun_steps > 0`），优先把
+`--chunk-size` 调大（例如 16~25）或降低 `--inference-rate`，而不是调大
+`--rtc-margin-steps`。
+
 检查 `--dry-run` 输出的 `first_action` 是否在合理范围（关节 rad、夹爪 0–1）。
 
 ---
@@ -165,6 +171,15 @@ python scripts/fastwam_serve.py \
 `docs/cobotmagic_fastwam_inference.md`。chunk 长度、去噪步数、重规划间隔都是服务端
 参数；客户端只负责逐帧发观测、收一步 32D 动作。
 
+`--rtc`（默认开启）让服务端在后台预取下一个 chunk，并用“推理期间客户端实际在执行的
+动作”作为 inpainting prefix 条件化新 chunk，因此不再出现每 8 步一次的停顿/跳变：
+
+- `--rtc-guidance-weight`：prefix 引导强度（0–1，默认 0.5；1 = 硬冻结）。
+- `--replan-steps`：RTC 模式下的预取阈值（队列剩余步数低于它就开始下一轮推理）。
+- `--prefetch-margin-steps` / `--initial-infer-seconds`：延迟估计余量/初值；服务端
+  会根据实测推理耗时自动调整 prefix 长度。
+- 如遇兼容性问题或想复现旧行为，用 `--no-rtc` 恢复同步推理（会重新出现边界卡顿）。
+
 #### 控制端
 
 ```bash
@@ -186,7 +201,9 @@ python run_fastwam_native_client.py --host <ip> --port 8001 \
 ```
 
 - `--instruction` 默认是 items-handover 训练指令；训练用什么就发什么。
-- 原生服务端有状态，只支持 `chunk_sync`；客户端每步串行调用 `select_action`。
+- 原生服务端有状态，客户端每步串行调用 `select_action`；新版服务端内部异步预取，
+  每次调用立即返回，客户端仍保持逐帧串行协议。客户端会把 `--fps` 发给服务端用于
+  计算 prefix 长度。
 - 中断后客户端自动 `reset`，清掉服务端队列里剩下的动作。
 
 ---
@@ -196,13 +213,14 @@ python run_fastwam_native_client.py --host <ip> --port 8001 \
 | 目标 | 调整 |
 | --- | --- |
 | 推理太慢、动作断续 | `streaming` + 提高 `--inference-rate`（需服务端跟得上） |
-| 新旧 chunk 切换抖动 | 增大 `--min-smooth-steps`，减小 `--latency-k` |
-| 动作滞后明显 | 增大 `--latency-k`（丢弃新 chunk 前缀） |
+| 新旧 chunk 切换抖动（pi0.5） | 用 `streaming` + `--rtc auto`（服务端声明支持时自动开启）；调 `--rtc-guidance-weight` |
+| 新旧 chunk 切换抖动 | 增大 `--min-smooth-steps`，减小 `--latency-k`（非 RTC 路径） |
+| 动作滞后明显 | 增大 `--latency-k`（丢弃新 chunk 前缀，非 RTC 路径） |
 | 夹爪不开/不闭 | 先试 `--action-gripper binary` 或 `--gripper_threshold 0.5` |
 | 夹爪方向反 | 检查训练数据夹爪语义；`policy` vs `meters` vs `old` |
 | 手臂动作过大 | 降低 `--joint-speed-percent`（默认 50） |
 | 单次推理超时 | FastWAM `--request-timeout 300`；检查服务端显存 |
-| FastWAM 原生 chunk 边界卡顿 | 增大服务端 `--replan-steps` 或降低 `--num-inference-steps` |
+| FastWAM 原生 chunk 边界卡顿 | 新版服务端默认 RTC；确认没有加 `--no-rtc`。仍卡顿则增大 `--replan-steps` 或降低 `--num-inference-steps` |
 | FastWAM 原生握手失败 | 端口上是 openpi/HTTP，不是 `fastwam_serve.py`；核对端口与隧道 |
 | FastWAM 原生被 1011 断开 | 服务端处理器抛异常：看服务器终端 traceback；常见显存不足 / ckpt-stats 不匹配 |
 
